@@ -18,6 +18,10 @@ asarUnpack:
   # The payload Node cannot read office.js through the asar.
   - node_modules/ds-bot/office.js
   - node_modules/ds-bot/src/host/skills/**
+  # The process guard is a program: Electron cannot start one from inside the
+  # asar, and it owns the Job Object that keeps an agent's process tree from
+  # outliving the Host (ds-bot/native/proc-guard).
+  - node_modules/ds-bot/native/proc-guard/**
   # Automatic unpacking misses versioned Linux libraries such as libvips-cpp.so.8.18.7.
   - node_modules/@img/sharp*/**
   # The signed "DSH Computer Use" helper and the Cua Driver binaries are programs;

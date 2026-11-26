@@ -36,6 +36,7 @@
     "src/host/",
     "src/shared/",
     "src/office/",
+    "native/proc-guard/",
     "client.js",
     "link.js",
     "office.js",

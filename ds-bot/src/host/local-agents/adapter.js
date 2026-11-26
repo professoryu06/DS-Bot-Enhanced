@@ -8,6 +8,10 @@ import { LlmAdapter, LlmError, offloadedImageText, resolveImageAttachmentAccess,
 import { textOf } from '../text.js'
 import { engineOf, cliMode, signInFor } from './engines.js'
 import { LoopbackMcp } from './mcp.js'
+import { scheduleIdleRetirement } from '../bot-runtime/idle-reaper.js'
+import { createEviction, EVICTION_IDLE } from '../bot-runtime/eviction.js'
+import { closePool } from '../bot-runtime/pool.js'
+import { validateWorkspace, workspaceKey } from '../bot-runtime/workspace.js'
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 // A window belongs to the model, not to the Session that reported it, and the model
@@ -17,6 +21,32 @@ const windowKey = (route, model) => `${route}\u0000${model}`
 const REPLAY_MESSAGES = 12
 const REPLAY_BYTES = 24 * 1024
 const IDLE_CLOSE_MS = 10 * 60_000
+// The lifecycle of one Session inside its CLI process. `phase` is the state
+// machine; `state` stays the coarse gate the rest of the adapter and the tests
+// already use (idle / running / suspended).
+//   idle              nothing in flight; the idle reaper may retire the process
+//   streaming         a turn is running and the model is writing
+//   tool_running      the CLI is executing a tool call DS Bot bridged
+//   waiting_approval  the user (or the preset) has not answered a permission ask
+//   cancelled         the turn was stopped on purpose
+//   interrupted       the process or Session went away mid-turn
+//   error             the CLI reported a failure
+export const PHASES = Object.freeze({
+  IDLE: 'idle',
+  STREAMING: 'streaming',
+  TOOL_RUNNING: 'tool_running',
+  WAITING_APPROVAL: 'waiting_approval',
+  CANCELLED: 'cancelled',
+  INTERRUPTED: 'interrupted',
+  ERROR: 'error',
+})
+const BUSY_PHASES = new Set([PHASES.STREAMING, PHASES.TOOL_RUNNING, PHASES.WAITING_APPROVAL])
+
+// Two Bots are in one folder when their canonical keys match; an unset folder is
+// its own case, so a Bot without one is never "the same" as another.
+const sameWorkspace = (one, other) => (one === undefined || other === undefined
+  ? one === other
+  : workspaceKey(one) === workspaceKey(other))
 const APPROVE_TOOL = 'approve_agent_action'
 // A CLI that answers its compaction command first and condenses after (Devin) says
 // that it started within this long, or it is taken to have condensed without a word.
@@ -72,7 +102,20 @@ export class LocalAgentAdapter extends LlmAdapter {
     this.windows = new Map()   // route\0model -> the window the CLI reported for it
     this.probes = new Map()    // route -> the probe under way
     this.sideRequests = new Set()
+    this.engineOps = new Map()   // route\0owner -> the switch or creation under way
+    this.liveOps = new Map()     // sessionId -> the liveFor() under way
+    // How often a background cleanup could not close an engine. A failed close
+    // keeps the engine cached for a retry, so it must not disappear silently; the
+    // count is read-only to the rest of the Host and carries no error text.
+    this.closeFailures = 0
+    this.activitySeq = 0
     this.disposed = false
+    // A start that had to queue asks for an idle process to be retired; see
+    // evictIdleFor(). The pool is shared, so it names only a direction: it never
+    // closes a process that is running a turn.
+    if (deps.processPool !== undefined) {
+      deps.processPool.onWait = (tier) => { if (!this.disposed) void this.evictIdleFor(tier).catch(() => {}) }
+    }
   }
 
   providerInfo(route) {
@@ -82,15 +125,81 @@ export class LocalAgentAdapter extends LlmAdapter {
   providerRetryPolicy() { return undefined }
   imageRequestPricing() { return undefined }
 
-  engine(route) {
-    let driver = this.engines.get(route)
+  // The engine a Bot's Session runs on. Creation, closing and a change of
+  // working directory are serialized per route+owner (P1-1): concurrent callers
+  // share one operation, so two switches can never build two engines or leave
+  // one of them outside the cache.
+  async engine(route, owner, workspace) {
+    const key = owner === undefined ? route : `${route}\u0000${owner}`
+    const running = this.engineOps.get(key)
+    if (running !== undefined) {
+      const settled = await running
+      if (workspace !== undefined && !sameWorkspace(settled?.dsBotWorkspace, workspace)) {
+        throw new LlmError('the Bot is already switching to another working directory', 'LOCAL_AGENT_BUSY')
+      }
+      return settled
+    }
+    const operation = this.engineOnce(route, owner, workspace, key)
+    this.engineOps.set(key, operation)
+    try {
+      return await operation
+    } finally {
+      if (this.engineOps.get(key) === operation) this.engineOps.delete(key)
+    }
+  }
+
+  async engineOnce(route, owner, workspace, key) {
+    // A close for this Bot that is still running or has failed is a barrier
+    // across all of its Sessions: until the old process is gone, no route, folder
+    // or model may start another one beside it. The wait joins the one close in
+    // flight instead of asking the engine to close a second time, and it repeats
+    // until no engine of this owner is closing or failed.
+    if (owner !== undefined) {
+      const suffix = `\u0000${owner}`
+      for (;;) {
+        const closing = [...this.engines].find(([otherKey, entry]) => otherKey.endsWith(suffix)
+          && (entry.dsBotClosing !== undefined || entry.dsBotCloseFailed === true))
+        if (closing === undefined) break
+        await this.closeEngine(closing[1], 'the old agent could not be closed; not starting another one for this Bot')
+      }
+    }
+    let driver = this.engines.get(key)
+    if (driver !== undefined && workspace !== undefined && !sameWorkspace(driver.dsBotWorkspace, workspace)) {
+      this.assertSwitchable(driver, route)
+      // The old process must be gone before a new one may start: its close is
+      // awaited and its failure is fatal to the switch, never swallowed.
+      await this.closeEngine(driver, 'the old agent could not be closed; not starting one in the new working directory')
+      driver = undefined
+    }
     if (driver === undefined) {
       const spec = engineOf(route, this.deps.customAgents())
       if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'NO_ADAPTER')
-      driver = this.deps.spawnEngine(spec.kind, route, spec)
-      this.engines.set(route, driver)
+      // Two Bots on one CLI in one folder is allowed (each gets its own process),
+      // but it is worth saying: the CLI's own state in that folder is shared.
+      if (workspace !== undefined) {
+        for (const [otherKey, other] of this.engines) {
+          if (otherKey === key || other.route !== route || !sameWorkspace(other.dsBotWorkspace, workspace)) continue
+          this.deps.rt?.warn?.('ds-bot: two Bots run %s in the same working directory; their CLI processes may contend for that folder\'s state', route)
+          break
+        }
+      }
+      driver = this.deps.spawnEngine(spec.kind, route, workspace === undefined ? spec : { ...spec, spawnCwd: workspace })
+      driver.dsBotWorkspace = workspace
+      this.watchStale(driver)
+      this.engines.set(key, driver)
     }
     return driver
+  }
+
+  // Refuse to move a Bot's workspace while anything it owns is in flight.
+  assertSwitchable(engine, route) {
+    // A live that is dead is already waiting for its failed close to be retried:
+    // it holds no turn, so it must not read as busy and block the retry.
+    const busy = [...this.live.values()].some(live => !live.dead && live.engine === engine
+      && (live.claims > 0 || live.opening === true || live.phase !== PHASES.IDLE || live.state !== 'idle'))
+      || [...this.sideRequests].some(request => request.engine === engine)
+    if (!busy) return
+    throw new LlmError(`stop the running sessions of ${route} before changing its working directory`, 'LOCAL_AGENT_BUSY')
   }
 
   // What DS Bot knows of a route without starting its CLI: the CLI's default, what a
@@ -121,7 +230,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   async askModels(route) {
-    const engine = this.engine(route)
+    const engine = await this.engine(route)
     try {
       const models = await engine.listModels({ cwd: this.deps.probeCwd(), mcp: undefined })
       this.modelCache.set(route, (models ?? []).filter(model => model.id !== 'default')
@@ -152,12 +261,64 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // ---------------------------------------------------------------------------
   // The live bridge for one DS Bot Session.
-  async liveFor(options, preset) {
+  // P1-2: one creation per Session. Two callers arriving before the first
+  // settles would otherwise build two live objects; the map could point at only
+  // one of them while the other still holds claims and an event queue.
+  liveFor(options, preset, settings = {}) {
+    const sessionId = String(options.sessionId)
+    const previous = this.liveOps.get(sessionId) ?? Promise.resolve()
+    const operation = previous.then(
+      () => this.liveForOnce(options, preset, settings),
+      () => this.liveForOnce(options, preset, settings),
+    )
+    const tail = operation.catch(() => {})
+    this.liveOps.set(sessionId, tail)
+    return operation.finally(() => {
+      if (this.liveOps.get(sessionId) === tail) this.liveOps.delete(sessionId)
+    })
+  }
+
+  async liveForOnce(options, preset, { claim = false } = {}) {
     const sessionId = String(options.sessionId)
     let live = this.live.get(sessionId)
     const record = this.deps.record(sessionId)
     const route = options.provider
-    if (live !== undefined && !live.dead && live.route === route) {
+    if (live !== undefined && (live.dead || live.closing)) {
+      // Never swallow this: an engine that would not close is still alive. Every
+      // later attempt — another route, folder, model or preset — must run the
+      // close again and keep failing until the process is actually gone.
+      await live.disposal.evict()
+      live = undefined
+    }
+    const isolatedOwner = this.deps.botForSession?.(sessionId)
+    const owner = this.deps.botForSession === undefined ? undefined : (isolatedOwner ?? `session:${sessionId}`)
+    // P1-4: the folder a Bot works in can change between turns. Reading it on
+    // every turn is what makes the change take effect; a busy Session refuses it
+    // rather than continuing in the old folder.
+    const wanted = owner === undefined ? undefined : await validateWorkspace(await this.deps.cwdFor(sessionId), { botId: isolatedOwner })
+    // P0-1: a claim belongs to another caller until this one takes its own, and
+    // it is taken only further down. `claims > 0` therefore means "someone else
+    // is using this Session right now" — closing it here would interrupt a turn
+    // that has not reached streaming yet. Such a change is refused, not waited
+    // for: the caller is told to retry, and nothing is torn down.
+    const workspaceMoved = live !== undefined && wanted !== undefined && !sameWorkspace(live.cwd, wanted)
+    const routeChanged = live !== undefined && live.route !== route
+    const reopenNeeded = live !== undefined && (live.model !== options.model || live.preset !== preset)
+    if (live !== undefined && live.claims > 0) {
+      // A running turn keeps its Session: the new model applies to a later turn,
+      // and a route change is refused rather than interrupting it.
+      if (routeChanged || ((workspaceMoved || reopenNeeded) && live.state === 'idle')) {
+        throw new LlmError('this conversation is in use; retry when its turn ends', 'LOCAL_AGENT_BUSY')
+      }
+    }
+    if (workspaceMoved) {
+      if (live.phase !== PHASES.IDLE || live.state !== 'idle' || live.opening === true) {
+        throw new LlmError('stop this conversation before changing its working directory', 'LOCAL_AGENT_BUSY')
+      }
+      await this.closeLive(live, { idle: true })
+      live = undefined
+    }
+    if (live !== undefined && !live.dead && !live.closing && live.route === route) {
       // An agent CLI can exit between the spawn and its first message (a failed
       // sign-in, for one): the cached bridge is dead, so the next call starts a
       // new process instead of writing into the one that is gone.
@@ -171,14 +332,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       // A CLI takes its model and permission mode when its session opens. Another
       // model or preset reopens the same CLI session as soon as no turn runs in it.
-      if ((live.model === options.model && live.preset === preset) || live.state !== 'idle') return live
+      if ((live.model === options.model && live.preset === preset) || live.state !== 'idle') {
+        // Taken before the return and after every await of this path, so a failed
+        // close on the reopen path below can never leak a claim.
+        if (claim) live.claims += 1
+        return live
+      }
       await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
     const spec = engineOf(route, this.deps.customAgents())
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
-    const engine = this.engine(route)
+    const cwd = wanted
+    const engine = await this.engine(route, owner, cwd)
     live = {
-      sessionId, route, spec, engine, dead: false,
+      sessionId, botId: isolatedOwner, route, spec, engine, dead: false,
       record,
       cliSessionId: record?.cliSessionId,
       handed: record?.handedId,
@@ -194,11 +361,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       // 'idle': no CLI turn. 'running': a prompt is in flight. 'suspended': the
       // turn waits on a bridged tool call or a permission answer.
       state: 'idle',
+      phase: PHASES.IDLE,
+      // A turn holds a claim from liveFor() until its stream ends; eviction only
+      // considers a Session with none.
+      claims: claim ? 1 : 0,
+      opening: false,
+      closing: false,
+      // Set by the first disposeLive() run: the session-level cleanup (trace,
+      // forget, MCP, waiters) happens once even when the engine close is retried.
+      cleaned: false,
       // Prompts queued while a turn runs (ACP speaks one prompt at a time);
       // the drain sends the next one when the turn ends.
       queue: [],
       idle: undefined,
-      cwd: record?.cwd,
+      cwd: cwd ?? record?.cwd,
       model: options.model,
       preset,
       // What the CLI reported of its own context ({used, size, stale}) and how often
@@ -208,20 +384,149 @@ export class LocalAgentAdapter extends LlmAdapter {
       // Output of a request DS Bot made for itself may trail its end (Devin's
       // "Context compacted"); until the next prompt, text, thoughts and activity drop.
       mute: false,
+      // Monotonic activity stamp used for LRU eviction when 20+ Bots share slots.
+      lastActiveSeq: ++this.activitySeq,
     }
     live.push = (event) => {
       this.observe(live, event)
+      if (event?.type === 'done') this.trace(live, 'stop_reason_received', event.reason)
+      else if (event?.type === 'call' || event?.type === 'permission' || event?.type === 'activity') this.trace(live, 'tool_activity')
+      else if (event?.type === 'error') this.trace(live, event.processExit ? 'process_exit' : 'interrupted_needs_review', 'error', event)
       if (live.mute && live.state === 'idle' && (event?.type === 'text' || event?.type === 'thought' || event?.type === 'activity' || event?.type === 'status')) return
-      clearTimeout(live.idle)
-      live.idle = setTimeout(() => void this.closeLive(live, { idle: true }), IDLE_CLOSE_MS)
-      live.idle.unref?.()
+      this.armIdle(live)
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
       else live.events.push(event)
     }
     live.next = () => (live.events.length > 0 ? Promise.resolve(live.events.shift()) : new Promise(resolve => live.waiters.push(resolve)))
+    live.disposal = createEviction(() => this.disposeLive(live))
     this.live.set(sessionId, live)
     return live
+  }
+
+  // Every phase change goes through here, so the coarse gate and the fine state
+  // machine cannot drift apart.
+  setPhase(live, phase) {
+    live.phase = phase
+    live.lastActiveSeq = ++this.activitySeq
+    if (BUSY_PHASES.has(phase)) {
+      live.state = phase === PHASES.STREAMING ? 'running' : 'suspended'
+      return
+    }
+    live.state = 'idle'
+    this.maybeEvict(live)
+  }
+
+  // A Session that just went idle frees its process for a start that is already
+  // waiting for a slot. Deferred by a tick so the turn's own reader is done.
+  maybeEvict(live) {
+    const pool = this.deps.processPool
+    if (pool === undefined || this.disposed || pool.waiting === 0) return
+    if (live.dead || live.disposal?.state !== EVICTION_IDLE) return
+    setTimeout(() => {
+      if (this.disposed || pool.waiting === 0) return
+      const tier = pool.waiters.business.length > 0 ? 'business' : 'background'
+      void this.evictIdleFor(tier).catch(() => {})
+    }, 0).unref?.()
+  }
+
+  // A late exit from a process this Host already replaced is recorded, never
+  // acted on: the pool slot it held was its own, and the current process keeps
+  // its sessions and its slot.
+  watchStale(engine) {
+    if (engine === undefined || engine.onStaleExit !== undefined) return
+    engine.onStaleExit = (info) => {
+      void this.deps.traceLog?.record({
+        event: 'stale_process_exit',
+        ...(Number.isSafeInteger(info?.pid) ? { pid: info.pid } : {}),
+        ...(Number.isSafeInteger(info?.exitCode) ? { exitCode: info.exitCode } : {}),
+        reason: 'exit',
+      }).catch(() => {})
+    }
+  }
+
+  armIdle(live) {
+    // A failed close is reported by the caller that needs the slot; the idle
+    // reaper has none, so it records the failure instead of leaving an unhandled
+    // rejection behind.
+    scheduleIdleRetirement(live, () => void this.closeLive(live, { idle: true }).catch(() => this.noteCloseFailure()), this.deps.idleCloseMs ?? IDLE_CLOSE_MS)
+  }
+
+  // A background cleanup that could not close an engine keeps it cached for a
+  // retry. The count is for the Host's diagnostics and the log line names no
+  // error text.
+  noteCloseFailure() {
+    this.closeFailures += 1
+    this.deps.rt?.warn?.('ds-bot: local agent engine close failed during background cleanup; keeping cached engine')
+  }
+
+  // Free a slot before opening a new process. Only a process whose every
+  // Session is idle and that no one-off request holds is a candidate, and a
+  // background engine gives way to a business turn before another business
+  // engine does. Eviction is single-flight per Session (live.disposal), so two
+  // callers racing for the same slot close it once.
+  async makeRoomFor(engine) {
+    const pool = this.deps.processPool
+    if (pool === undefined) return
+    const tier = engine.poolTier ?? 'business'
+    const needsSlot = pool.active >= pool.limit
+    const needsTierSlot = tier === 'background' && pool.backgroundActive >= pool.backgroundLimit
+    if (!needsSlot && !needsTierSlot) return
+    // Whenever the background sub-quota itself is full, evicting a business
+    // engine cannot free a background slot (even if the global pool is also
+    // full), so only background processes are candidates.
+    await this.evictIdle(engine, { backgroundOnly: needsTierSlot })
+  }
+
+  // A start that had to queue re-checks for an idle process: the one that was
+  // busy when it asked may have finished since, and it would otherwise hold
+  // its slot until the idle grace period ends.
+  evictIdleFor(tier = 'business') {
+    const pool = this.deps.processPool
+    const backgroundOnly = pool !== undefined && tier === 'background'
+      && (pool.active < pool.limit || pool.backgroundActive >= pool.backgroundLimit)
+    return this.evictIdle(undefined, { backgroundOnly })
+  }
+
+  async evictIdle(except, { backgroundOnly = false } = {}) {
+    const lives = [...this.live.values()]
+    const candidates = lives.filter(live => live.engine !== except && live.state === 'idle' && !live.dead && !live.opening
+      && live.claims === 0
+      && live.disposal?.state === EVICTION_IDLE
+      && !lives.some(other => other.engine === live.engine && (other.state !== 'idle' || other.opening || other.claims > 0))
+      && ![...this.sideRequests].some(request => request.engine === live.engine)
+      && (!backgroundOnly || live.engine.poolTier === 'background'))
+    if (candidates.length === 0) return
+    // Background work yields first; among equal tiers, evict the least-recently
+    // active engine (LRU across all live sessions sharing that engine) so hot
+    // collaborating Bots stay warm while cold idle Bots yield their slots.
+    const activityOf = (engine) => {
+      let latest = 0
+      for (const live of lives) {
+        if (live.engine === engine && (live.lastActiveSeq ?? 0) > latest) latest = live.lastActiveSeq
+      }
+      return latest
+    }
+    const rank = live => (live.engine.poolTier === 'background' ? 1 : 0)
+    candidates.sort((a, b) => (rank(b) - rank(a)) || (activityOf(a.engine) - activityOf(b.engine)))
+    const chosen = candidates[0].engine
+    for (const live of lives) {
+      if (live.engine === chosen && live.state === 'idle' && !live.opening && live.claims === 0) {
+        // Eviction is an optimisation: a process that will not close must not
+        // fail the turn that was only waiting for a slot.
+        await this.closeLive(live, { idle: true }).catch(() => this.noteCloseFailure())
+      }
+    }
+  }
+
+  trace(live, event, reason, details = {}) {
+    const log = this.deps.traceLog
+    if (log === undefined) return
+    const pid = details.pid ?? live.engine?.child?.pid
+    void log.record({ event, sessionId: live.sessionId, ...(live.botId === undefined ? {} : { botId: live.botId }), ...(Number.isSafeInteger(pid) ? { pid } : {}),
+      ...(reason === undefined ? {} : { reason }), ...(Number.isSafeInteger(details.exitCode) ? { exitCode: details.exitCode } : {}),
+      ...(live.startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - live.startedAt) }) })
+      .catch(() => this.deps.rt?.warn?.('local-agent lifecycle trace could not be written'))
   }
 
   // A Session's record: its CLI session, what was handed to it, and what the CLI said
@@ -293,7 +598,10 @@ export class LocalAgentAdapter extends LlmAdapter {
   // {used, size, compactions} of a Session's CLI session; `used` is undefined while
   // the CLI has not said how full it is since it last condensed.
   contextOf(sessionId) {
-    const live = this.live.get(sessionId)
+    const found = this.live.get(sessionId)
+    // A dead live is only waiting for its failed close to be retried; its figures
+    // are no longer this Session's, so fall back to what the record holds.
+    const live = found?.dead === true ? undefined : found
     const record = live === undefined ? this.deps.record(sessionId) : undefined
     const context = live?.context ?? record?.context
     const compactions = live?.compactions ?? record?.compactions ?? 0
@@ -311,33 +619,98 @@ export class LocalAgentAdapter extends LlmAdapter {
       || [...this.probes.keys()].some(route => route !== except && this.engines.get(route) === engine)
   }
 
-  async closeLive(live, { idle = false } = {}) {
-    if (live.dead) return
-    live.dead = true
-    clearTimeout(live.idle)
-    this.live.delete(live.sessionId)
-    live.engine.forget?.(live.sessionId)
-    live.mcp?.close()
-    if (idle) {
-      // The CLI session survives on the agent side; the process leaves and the
-      // next prompt resumes it.
-      live.engineSession = undefined
-      live.started = false
+  // One disposal per Session, however many callers ask: an idle timer, a route
+  // change and eviction can arrive together, and each must be able to wait for
+  // the same shutdown instead of starting a second one.
+  closeLive(live, { idle = false } = {}) {
+    if (idle) live.idleRetire = true
+    // Marked before the disposal promise runs: a new turn that looks the Session
+    // up in the same tick must not reuse one that is already being torn down.
+    live.closing = true
+    return live.disposal.evict()
+  }
+
+  async disposeLive(live) {
+    // The session-level teardown runs once. A failed engine close leaves the live
+    // object in the map for a retry, and the retry must not write a second
+    // close_live trace, forget the engine session again or wake the waiters twice.
+    if (!live.cleaned) {
+      live.cleaned = true
+      const idle = live.idleRetire === true
+      // Read before the phase moves: a Session torn down mid-turn is interrupted,
+      // and its waiters must hear an error, never a manufactured "done".
+      const busy = BUSY_PHASES.has(live.phase) || live.state !== 'idle'
+      if (busy) this.setPhase(live, PHASES.INTERRUPTED)
+      this.trace(live, 'close_live', idle ? 'idle' : 'disposed')
+      live.dead = true
+      clearTimeout(live.idle)
+      live.engine.forget?.(live.sessionId)
+      live.mcp?.close()
+      if (idle) {
+        // The CLI session survives on the agent side; the process leaves and the
+        // next prompt resumes it.
+        live.engineSession = undefined
+        live.started = false
+      }
+      const ended = !busy && !live.stopped && live.phase === PHASES.IDLE
+        ? { type: 'done', reason: 'stop' }
+        : { type: 'error', error: new Error('local agent interrupted before completion; review the result') }
+      for (const waiter of live.waiters.splice(0)) waiter(ended)
     }
-    for (const waiter of live.waiters.splice(0)) waiter({ type: 'done', reason: 'stop' })
     const stillUsed = this.engineInUse(live.engine)
-    if (!stillUsed) await live.engine.close?.().catch(() => {})
+    if (!stillUsed) {
+      // P1-1: a close that fails means the process may still be alive. Keep both
+      // the live (dead, for a retry) and the engine (marked, for the barrier) so
+      // no later attempt can start a replacement beside the old process. The
+      // close itself is single-flight, so a Session teardown and a switch that
+      // both retry share one call into the engine.
+      await this.closeEngine(live.engine, 'the agent process could not be closed')
+    }
+    // Only a completed disposal leaves the map: until then liveFor() finds the
+    // dead live and runs this close again instead of building a second engine.
+    if (this.live.get(live.sessionId) === live) this.live.delete(live.sessionId)
+  }
+
+  // P0-2 / P1-3: every close of a cached engine goes through here.
+  // The pending promise is attached before the first await, so the barrier is
+  // visible to every other Session and route of the Bot the moment the close
+  // starts — a process that is still going away must never have a replacement
+  // built beside it. A second caller shares the one close instead of asking the
+  // engine to close twice at once.
+  closeEngine(driver, message) {
+    if (driver.dsBotClosed === true) return Promise.resolve()
+    if (driver.dsBotClosing !== undefined) return driver.dsBotClosing
+    let pending
+    pending = Promise.resolve()
+      .then(() => driver.close?.())
+      .then(
+        () => {
+          driver.dsBotClosed = true
+          driver.dsBotCloseFailed = false
+          for (const [key, entry] of [...this.engines]) if (entry === driver) this.engines.delete(key)
+        },
+        (error) => {
+          driver.dsBotCloseFailed = true
+          throw new LlmError(`${message} (${error?.message ?? error})`, 'LOCAL_AGENT_CLOSE_FAILED')
+        },
+      )
+      .finally(() => {
+        if (driver.dsBotClosing === pending) driver.dsBotClosing = undefined
+      })
+    driver.dsBotClosing = pending
+    return pending
   }
 
   // The turn under way ends: the CLI stops, and a call it waits on gets an answer.
   stopTurn(live, reason) {
-    live.state = 'idle'
+    this.setPhase(live, PHASES.CANCELLED)
     live.stopped = true
     live.queue.length = 0
     const stopped = live.engineSession === undefined ? undefined : live.engine.cancel?.(live.engineSession)
     live.mcp?.failAll(new Error(reason))
     for (const pending of live.pending.values()) pending.resolve({ text: reason, isError: true })
     live.pending.clear()
+    this.armIdle(live)
     return stopped
   }
 
@@ -346,7 +719,9 @@ export class LocalAgentAdapter extends LlmAdapter {
   async closeSession(sessionId, reason = 'the conversation moved on') {
     const live = this.live.get(String(sessionId))
     if (live === undefined) return
-    this.stopTurn(live, reason)
+    // A dead live has no turn left to stop; closeLive() retries the engine close
+    // that kept it in the map.
+    if (!live.dead) this.stopTurn(live, reason)
     await this.closeLive(live, { idle: true })
   }
 
@@ -389,7 +764,27 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   // ---------------------------------------------------------------------------
+  // The turn's claim on its Session is released even when the consumer stops
+  // early, so a broken stream cannot pin a process forever.
   async *stream(options) {
+    let claimed
+    try {
+      yield* this.streamOnce(options, live => { claimed = live })
+    } finally {
+      if (claimed !== undefined) this.releaseClaim(claimed)
+    }
+  }
+
+  releaseClaim(live) {
+    live.claims = Math.max(0, live.claims - 1)
+    live.lastActiveSeq = ++this.activitySeq
+    // If the stream consumer held its claim past setPhase(IDLE)'s deferred
+    // maybeEvict tick, re-check now so queued Bots wake immediately instead of
+    // waiting for the idle timer.
+    if (live.claims === 0 && live.state === 'idle') this.maybeEvict(live)
+  }
+
+  async *streamOnce(options, onLive) {
     if (this.disposed) throw new LlmError('the local agents adapter is disposed', 'NO_ADAPTER')
     if (options.purpose === 'session-title') {
       const first = (options.messages ?? []).find(message => message.role === 'user')
@@ -404,7 +799,8 @@ export class LocalAgentAdapter extends LlmAdapter {
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
     const preset = this.deps.presetFor(sessionId)
-    const live = await this.liveFor(options, preset)
+    const live = await this.liveFor(options, preset, { claim: true })
+    onLive(live)
 
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.
@@ -479,8 +875,12 @@ export class LocalAgentAdapter extends LlmAdapter {
         instructions: live.spec.kind === 'codex' && freshCli ? instructions : undefined,
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }
-      live.engineSession = await live.engine.open(sessionId, openArgs)
-        .catch(error => { throw toLlmError(error, live) })
+      live.opening = true
+      try {
+        await this.makeRoomFor(live.engine)
+        live.engineSession = await live.engine.open(sessionId, openArgs)
+          .catch(error => { throw toLlmError(error, live) })
+      } finally { live.opening = false }
       // A resumed CLI reports its id only with `system/init`: keep the saved one
       // in the meantime, or a resume that fails would erase it.
       const reportedId = live.engineSession.acpSessionId ?? live.engineSession.threadId ?? live.engineSession.cliSessionId
@@ -654,7 +1054,9 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.stopped = false
     }
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
-    live.state = 'running'
+    this.setPhase(live, PHASES.STREAMING)
+    live.startedAt = Date.now()
+    this.trace(live, 'prompt_sent')
     // The turn an engine names is the one this stream reads: a finished turn's late
     // events carry another id and are dropped instead of answering this one (#1513).
     live.turnTag = undefined
@@ -792,7 +1194,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         case 'usage': yield addUsage(event.usage); break
         case 'call': {
           yield* closeBlocks()
-          live.state = 'suspended'
+          this.setPhase(live, PHASES.TOOL_RUNNING)
           // A team tool the CLI invoked over the loopback MCP server.
           for (const chunk of emitCalls([{ name: event.name, args: event.args, dshCallId: event.dshCallId }])) yield chunk
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -804,7 +1206,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           const answer = presetAnswer(this.deps.presetFor(live.sessionId), event)
           if (answer !== undefined) { event.reply(answer); break }
           yield* closeBlocks()
-          live.state = 'suspended'
+          this.setPhase(live, PHASES.WAITING_APPROVAL)
           // The CLI's own permission prompt, bridged as an approval tool call.
           const call = { name: APPROVE_TOOL, args: { action: event.action, ...(event.detail ? { detail: event.detail } : {}) }, dshCallId: event.id }
           live.pending.set(event.id, { name: APPROVE_TOOL, resolve: (result) => event.reply(pickAllowOption(event.options, result)) })
@@ -826,7 +1228,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.continuation = undefined
           yield* closeBlocks()
           if (event.usage !== undefined) yield addUsage(event.usage)
-          live.state = 'idle'
+          this.setPhase(live, PHASES.IDLE)
           // Input queued while this turn ran goes out as the next prompt
           // inside the same drain (ACP takes one prompt at a time).
           const next = live.queue.shift()
@@ -834,11 +1236,13 @@ export class LocalAgentAdapter extends LlmAdapter {
             this.sendInput(live, next, options.signal, options.reasoningEffort)
             break
           }
+          this.armIdle(live)
           yield { type: 'finish', reason: { kind: 'stop' } }
           return
         }
         case 'error': {
-          live.state = 'idle'
+          this.setPhase(live, PHASES.ERROR)
+          this.armIdle(live)
           throw toLlmError(event.error, live)
         }
         default: break
@@ -857,12 +1261,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   // when the CLI offers no way to ask for one (it then condenses only on its own).
   async compact(sessionId, signal) {
     return this.maintain(sessionId, signal, async (live) => {
-      live.state = 'running'
+      this.setPhase(live, PHASES.STREAMING)
       // Devin says "Context compacted" after the compaction ends, when no prompt runs.
       live.mute = true
       const sent = live.engine.compact?.(live.engineSession) === true
       if (!sent) {
-        live.state = 'idle'
+        this.setPhase(live, PHASES.IDLE)
         return 'unsupported'
       }
       this.meter(live, await this.collect(live, () => this.take(live), signal, { compaction: true }))
@@ -883,12 +1287,20 @@ export class LocalAgentAdapter extends LlmAdapter {
   // Session has no process for is opened for it and let go of after, so the next turn
   // opens it again with its own tools and instructions.
   async maintain(sessionId, signal, work) {
-    let live = this.live.get(sessionId)
-    const record = live === undefined ? this.deps.record(sessionId) : undefined
-    if (live === undefined && record?.cliSessionId === undefined) throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
+    const cached = this.live.get(sessionId)
+    // A dead live is only waiting for its close to be retried: it must not be
+    // used for work, and liveFor() below runs the close barrier before opening
+    // anything to replace it.
+    const stale = cached?.dead === true ? cached : undefined
+    const current = stale === undefined ? cached : undefined
+    const record = current === undefined ? this.deps.record(sessionId) : undefined
+    if (cached === undefined && record?.cliSessionId === undefined) throw new LlmError('this conversation has no session of its local agent yet', 'LOCAL_AGENT_ERROR')
+    let live = current
     let opened = false
     if (live === undefined || live.engineSession === undefined || live.engineSession.dead === true) {
-      live ??= await this.liveFor({ sessionId, provider: record.route, model: record.model }, this.deps.presetFor(sessionId))
+      const route = record?.route ?? stale?.route
+      const model = record?.model ?? stale?.model
+      live ??= await this.liveFor({ sessionId, provider: route, model }, this.deps.presetFor(sessionId))
       await this.openFor(live, sessionId)
       opened = true
     }
@@ -903,13 +1315,17 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.events.length = 0
       live.mute = true
       if (opened) await this.closeLive(live, { idle: true })
+      else this.armIdle(live)
     }
   }
 
   async openFor(live, sessionId) {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
-    live.engineSession = await live.engine.open(sessionId, {
+    live.opening = true
+    try {
+      await this.makeRoomFor(live.engine)
+      live.engineSession = await live.engine.open(sessionId, {
       cwd,
       mcp: undefined,
       resumeId: live.cliSessionId,
@@ -918,8 +1334,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       model: live.model,
       defaultEffort: live.record === undefined || live.record.model === live.model ? live.defaultEffort : undefined,
       effort: live.effort,
-    })
-      .catch(error => { throw toLlmError(error, live) })
+      }).catch(error => { throw toLlmError(error, live) })
+    } finally { live.opening = false }
     if (live.spec.kind === 'acp') {
       if (live.engineSession.defaultEffort !== undefined) live.defaultEffort = live.engineSession.defaultEffort
       live.effort = live.engineSession.effort
@@ -966,7 +1382,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       for (;;) {
         signal?.throwIfAborted()
         if (ended && (!compaction || condensed)) {
-          live.state = 'idle'
+          this.setPhase(live, PHASES.IDLE)
           return { text, usage }
         }
         const next = take()
@@ -996,16 +1412,16 @@ export class LocalAgentAdapter extends LlmAdapter {
             else throw new LlmError('the local agent did not condense its context', 'LOCAL_AGENT_ERROR')
             break
           case 'quiet':
-            live.state = 'idle'
+            this.setPhase(live, PHASES.IDLE)
             return { text, usage }
           case 'usage': add(event.usage); break
           case 'done':
             add(event.usage)
             ended = true
-            if (!compaction) live.state = 'idle'
+            if (!compaction) this.setPhase(live, PHASES.IDLE)
             break
           case 'error':
-            live.state = 'idle'
+            this.setPhase(live, PHASES.ERROR)
             throw toLlmError(event.error, live)
           default: break
         }
@@ -1031,21 +1447,34 @@ export class LocalAgentAdapter extends LlmAdapter {
     const route = record?.route
     const spec = route === undefined ? undefined : engineOf(route, this.deps.customAgents())
     if (spec === undefined) throw new LlmError('this conversation has no local agent', 'LOCAL_AGENT_MISSING')
-    const isolated = spec.kind === 'codex'
-    const engine = isolated ? this.deps.spawnEngine(spec.kind, route, spec) : this.engine(route)
+    const isolated = true
+    const engine = isolated ? this.deps.spawnEngine(spec.kind, route, spec) : await this.engine(route)
+    // Background work shares the pool on a sub-quota: it may hold one slot, and
+    // it always yielding to a Bot's own turn keeps memory refreshes from
+    // starving the conversation they serve.
+    engine.poolTier = 'background'
+    this.watchStale(engine)
     const request = { controller: new AbortController(), done: Promise.withResolvers(), engine, isolated }
     this.sideRequests.add(request)
     signal = AbortSignal.any([request.controller.signal, ...(signal === undefined ? [] : [signal])])
+    const timeout = setTimeout(() => request.controller.abort(new Error('background request timed out')), this.deps.sideTimeoutMs ?? 120_000)
+    timeout.unref?.()
+    const abortOpening = () => { if (!this.disposed) void engine.close?.().catch(() => {}) }
+    signal.addEventListener('abort', abortOpening, { once: true })
     const sideId = `dsbot-side-${randomUUID()}`
     let session
     try {
       signal.throwIfAborted()
+      await this.makeRoomFor(engine)
       session = await engine.open(sideId, {
         cwd: this.deps.probeCwd(), mcp: undefined, mode: cliMode(spec.kind, 'read-only'), preset: 'read-only', model: record.model, ephemeral: true,
         instructions: spec.kind === 'codex' ? system : undefined,
         system: spec.kind === 'claude' ? system : undefined,
-      }).catch(error => { throw toLlmError(error, { spec }) })
+      }).catch(error => { if (signal.aborted) throw signal.reason; throw toLlmError(error, { spec }) })
       signal.throwIfAborted()
+      // P2-1: how long this background request queued for a slot. The turn trace
+      // cannot carry it (there is no live Session), so it goes out on its own line.
+      void this.deps.traceLog?.record({ event: 'prompt_sent', ...(Number.isSafeInteger(engine.lastPoolWaitMs) ? { waitMs: engine.lastPoolWaitMs } : {}) }).catch(() => {})
       const side = { state: 'running', pending: new Map(), spec }
       // A decision needs no long thinking: the least the model offers, when it lists any.
       const efforts = (this.modelCache.get(route) ?? []).find(model => model.id === record.model)?.reasoning?.efforts ?? []
@@ -1057,6 +1486,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       const result = await this.collect(side, () => ({ event: Promise.race([session.next(), refused]), drop: () => {} }), signal)
       return this.meter({ sessionId, route, model: record.model }, result, kind).text
     } finally {
+      clearTimeout(timeout)
+      signal.removeEventListener('abort', abortOpening)
       try {
         if (session !== undefined) {
           if (signal.aborted) await engine.cancel?.(session)
@@ -1077,9 +1508,13 @@ export class LocalAgentAdapter extends LlmAdapter {
     for (const request of requests) request.controller.abort(new LlmError('the local agents adapter is disposed', 'NO_ADAPTER'))
     await Promise.all([...new Set(requests.map(request => request.engine))].map(engine => engine.close?.().catch(() => {})))
     await Promise.all(requests.map(request => request.done.promise))
-    for (const live of Array.from(this.live.values())) await this.closeLive(live)
-    for (const engine of Array.from(this.engines.values())) await engine.close?.().catch(() => {})
+    for (const live of Array.from(this.live.values())) await this.closeLive(live).catch(() => this.noteCloseFailure())
+    for (const engine of Array.from(this.engines.values())) {
+      await this.closeEngine(engine, 'the agent process could not be closed').catch(() => this.noteCloseFailure())
+    }
     this.engines.clear()
+    if (this.deps.processPool !== undefined) closePool(this.deps.processPool)
+    await this.deps.traceLog?.flush()
   }
 }
 

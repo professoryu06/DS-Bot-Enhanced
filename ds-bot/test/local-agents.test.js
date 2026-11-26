@@ -194,7 +194,7 @@ test('acp: a stopped prompt cannot fail or finish the following turns', async (t
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())
   const control = new AbortController()
-  const engine = adapter.engine('local-acp-fake')
+  const engine = await adapter.engine('local-acp-fake')
   const prompt = engine.prompt.bind(engine)
   let started
   const ready = new Promise(resolve => { started = resolve })
@@ -223,7 +223,7 @@ test('acp: a missing cancel acknowledgement cannot freeze subsequent turns', asy
     const adapter = makeAdapter({ acpArgs: ['--no-cancel-ack', ...(late ? ['--late-cancel-reply'] : [])], cancelAckTimeoutMs: 20 })
     t.after(() => adapter.dispose())
     await collect(adapter.stream(options('s1', [user('m0', 'hello')])))
-    const engine = adapter.engine('local-acp-fake')
+    const engine = await adapter.engine('local-acp-fake')
     const peer = engine.peer
     const control = new AbortController()
     const stopped = collect(adapter.stream(options('s1', [user('m0', 'hello'), user('m1', 'hang')], { signal: control.signal })))
@@ -256,7 +256,7 @@ test('acp: Stop interrupts a new prompt waiting for a missing cancel acknowledge
   const adapter = makeAdapter({ acpArgs: ['--no-cancel-ack'], cancelAckTimeoutMs: 10_000 })
   t.after(() => adapter.dispose())
   await collect(adapter.stream(options('s1', [user('m0', 'hello')])))
-  const engine = adapter.engine('local-acp-fake')
+  const engine = await adapter.engine('local-acp-fake')
   const session = adapter.live.get('s1').engineSession
   const control = new AbortController()
   const first = engine.prompt(session, [{ type: 'text', text: 'hang' }], { signal: control.signal })
@@ -2255,7 +2255,7 @@ test('ACP upstream error data preserves code, detail and status (#1806)', async 
         jsonrpc: '2.0', id: request.id,
         error: { code: entry.outerCode ?? -32603, message: entry.message ?? 'Internal error', data: entry.data },
       })))
-      adapter.engine('local-acp-fake').prompt = () => peer.request('session/prompt', {})
+      ;(await adapter.engine('local-acp-fake')).prompt = () => peer.request('session/prompt', {})
       await assert.rejects(collect(adapter.stream(options('s1', [user('m1', 'hello')]))), err => {
         assert.equal(err.code, entry.code)
         assert.ok(err.message.includes(entry.text), err.message)

@@ -1,17 +1,26 @@
 // The Claude Code engine: one process per session, stream-json both ways.
 // stdin takes user/control JSON messages; stdout streams the assistant's
 // events until a `result` ends the turn.
-import { cleanEnv, findEngineExecutable, spawnAgent } from './discover.js'
+import { cleanEnv, findEngineExecutable, spawnAgent, stopChild } from './discover.js'
 import { lineSplitter } from './lines.js'
 
 // Claude Code tools that only read; the rest may change files or run something.
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
 
 export class ClaudeEngine {
-  constructor(route, engine, { findExecutable }) {
+  constructor(route, engine, { findExecutable, processPool, closeGraceMs = 5_000, closeKillMs = 2_000 }) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.processPool = processPool
+    this.closeGraceMs = closeGraceMs
+    this.closeKillMs = closeKillMs
+    this.poolTier = 'business'
+    this.closed = false
+    // One controller per queued start: closing the engine must cancel every
+    // waiter, not just the one that overwrote a shared field.
+    this.waiting = new Set()
+    this.children = new Set()
     this.sessions = new Map()
   }
 
@@ -58,11 +67,21 @@ export class ClaudeEngine {
   }
 
   async close() {
-    for (const session of this.sessions.values()) session.kill()
+    this.closed = true
+    for (const controller of this.waiting) controller.abort(new Error('agent closed while waiting for a process slot'))
+    this.waiting.clear()
+    for (const session of this.sessions.values()) session.markDead()
+    this.sessions.clear()
+    // Everything this engine ever spawned, including sessions already forgotten,
+    // is waited for: a close that returns before the OS reaped the process would
+    // hand its pool slot to the next start while the old process still runs.
+    const children = [...this.children]
+    this.children.clear()
+    await Promise.all(children.map(child => stopChild(child, { name: this.engine.name, graceMs: this.closeGraceMs, killMs: this.closeKillMs })))
   }
 }
 
-class ClaudeSession {
+export class ClaudeSession {
   constructor(engine, dshSessionId) {
     this.engine = engine
     this.dshSessionId = dshSessionId
@@ -70,6 +89,7 @@ class ClaudeSession {
     this.waiters = []
     this.dead = false
     this.idWaiters = []
+    this.killGraceMs = 5_000
   }
 
   emit(event) {
@@ -90,6 +110,25 @@ class ClaudeSession {
     if (this.child !== undefined) return this
     const bin = findEngineExecutable(this.engine.engine, name => this.engine.findExecutable(name))
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    // P1-1: every queued start owns its controller, so close() can cancel all
+    // of them instead of only the last one written to a shared field.
+    const controller = new AbortController()
+    this.engine.waiting.add(controller)
+    let release = () => {}
+    try {
+      release = this.engine.processPool === undefined
+        ? () => {}
+        : await this.engine.processPool.acquire(controller.signal, { tier: this.engine.poolTier })
+    } finally {
+      this.engine.waiting.delete(controller)
+    }
+    this.engine.lastPoolWaitMs = release.waitMs
+    // The engine may have been closed while this start waited for a slot, and
+    // the Session itself may have been forgotten: give the lease back and stop.
+    if (this.engine.closed || this.dead || controller.signal.aborted) {
+      release()
+      throw controller.signal.reason ?? new Error(`${this.engine.engine.name} closed while waiting for a process slot`)
+    }
     // Fixture scripts in tests ride in spec.args ahead of the real CLI flags.
     // The stream-json formats only exist in print mode: without `--print` the
     // CLI starts an interactive session and never speaks this protocol.
@@ -111,12 +150,27 @@ class ClaudeSession {
       args.push('--allowedTools', 'mcp__dsbot')
     }
     this.resumeId = resumeId
-    const child = this.child = spawnAgent(bin, args, {
-      env: cleanEnv(this.engine.env ?? {}),
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
+    let child
+    try {
+      child = spawnAgent(bin, args, {
+        env: cleanEnv(this.engine.env ?? {}),
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      release()
+      throw error
+    }
+    this.child = child
+    this.engine.children.add(child)
+    // Generation token: a killed process may still deliver exit/error after the
+    // Session has been forgotten, and must not act on whatever replaced it.
+    const instanceId = this.instanceId = (this.instanceId ?? 0) + 1
+    const stale = () => this.child !== child || this.instanceId !== instanceId
+    const reportStale = () => this.engine.onStaleExit?.({ engine: 'claude', pid: child.pid, instanceId, current: this.instanceId })
+    child.once('exit', release)
+    child.once('error', release)
     // stderr is not part of the protocol, but it is where a CLI that cannot
     // start says why; its tail goes into the error the turn shows.
     let stderr = ''
@@ -132,6 +186,8 @@ class ClaudeSession {
     // not on the child: without this listener the host dies with an unhandled
     // stream error. The failure goes into the session queue instead.
     child.stdin.on('error', (error) => {
+      this.engine.children.delete(child)
+      if (stale()) { reportStale(); return }
       this.dead = true
       const failure = fail(`${this.engine.engine.name} stopped reading input: ${error.message}`)
       this.rejectStart?.(failure)
@@ -139,6 +195,8 @@ class ClaudeSession {
       this.emit({ type: 'error', error: failure })
     })
     child.on('error', (error) => {
+      this.engine.children.delete(child)
+      if (stale()) { reportStale(); return }
       this.dead = true
       const failure = fail(`${this.engine.engine.name} could not start: ${error.message}`)
       this.rejectStart?.(failure)
@@ -146,6 +204,8 @@ class ClaudeSession {
       this.emit({ type: 'error', error: failure })
     })
     child.on('exit', (code, signal) => {
+      this.engine.children.delete(child)
+      if (stale()) { reportStale(); return }
       this.dead = true
       // Claude Code deletes old conversations; resuming one that is gone exits
       // before init with this line on stderr.
@@ -263,11 +323,22 @@ class ClaudeSession {
     this.write({ type: 'control_request', request: { subtype: 'interrupt' } })
   }
 
-  kill() {
+  markDead() {
     this.dead = true
-    this.child?.kill('SIGTERM')
-    setTimeout(() => { try { this.child?.kill('SIGKILL') } catch {} }, 5_000).unref?.()
+  }
+
+  // P1-2: capture the target once. The old code cleared this.child and then let
+  // the SIGKILL timer read it again, so a replacement process could be killed.
+  kill() {
+    const child = this.child
+    this.dead = true
     this.child = undefined
+    if (child === undefined) return
+    if (child.exitCode !== null || child.signalCode !== null) return
+    try { child.kill('SIGTERM') } catch {}
+    const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, this.killGraceMs ?? 5_000)
+    timer.unref?.()
+    child.once('exit', () => clearTimeout(timer))
   }
 }
 

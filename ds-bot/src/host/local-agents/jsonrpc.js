@@ -12,16 +12,23 @@ export class JsonRpcPeer {
     this.requestHandler = undefined
     this.notificationHandler = undefined
     this.closed = undefined
+    this.closedError = undefined
   }
 
-  // The process ended: every request still waiting fails.
+  // The process ended: every request still waiting fails, and any later request
+  // rejects immediately instead of sitting pending until its timeout (or forever).
   close(error = new Error('the connection closed')) {
+    if (this.closedError !== undefined) return
+    this.closedError = error
+    this.requestHandler = undefined
+    this.notificationHandler = undefined
     for (const [, call] of this.pending) call.reject(error)
     this.pending.clear()
     this.closed?.()
   }
 
   handleLine(line) {
+    if (this.closedError !== undefined) return
     let message
     try { message = JSON.parse(line) } catch { return }
     if (message === null || typeof message !== 'object') return
@@ -35,8 +42,8 @@ export class JsonRpcPeer {
     }
     if (typeof message.method !== 'string') return
     if (message.id !== undefined) {
-      const respond = (result) => this.write({ jsonrpc: '2.0', id: message.id, result })
-      const refuse = (error) => this.write({ jsonrpc: '2.0', id: message.id, error: typeof error === 'object' && error !== null ? { code: error.code ?? -32603, message: String(error.message ?? error) } : { code: -32603, message: String(error) } })
+      const respond = (result) => { if (this.closedError === undefined) this.write({ jsonrpc: '2.0', id: message.id, result }) }
+      const refuse = (error) => { if (this.closedError === undefined) this.write({ jsonrpc: '2.0', id: message.id, error: typeof error === 'object' && error !== null ? { code: error.code ?? -32603, message: String(error.message ?? error) } : { code: -32603, message: String(error) } }) }
       try {
         const answer = this.requestHandler?.(message.method, message.params, message)
         if (answer === undefined) { refuse({ code: -32601, message: `method not found: ${message.method}` }); return }
@@ -48,6 +55,7 @@ export class JsonRpcPeer {
   }
 
   request(method, params, { signal, timeout = 120_000 } = {}) {
+    if (this.closedError !== undefined) return Promise.reject(this.closedError)
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
@@ -73,6 +81,7 @@ export class JsonRpcPeer {
   }
 
   notify(method, params) {
+    if (this.closedError !== undefined) return
     this.write({ jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }) })
   }
 }

@@ -3,7 +3,8 @@
 // check line or after the CLI condensed on its own, the CLI condenses on request and
 // writes the handoff note, and the part moves on.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { format } from 'node:util'
@@ -14,6 +15,8 @@ import { AcpEngine, modelsFromProbe, usageOf } from '../src/host/local-agents/ac
 import { ENGINES } from '../src/host/local-agents/engines.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { install as partsInstall } from '../src/host/parts.js'
+import { TraceLog } from '../src/host/bot-runtime/trace-log.js'
+import { ProcessPool } from '../src/host/bot-runtime/pool.js'
 import { fakeContext } from './fake-ctx.js'
 
 const FIXTURE = name => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
@@ -58,15 +61,16 @@ test('Codex 0.166, as recorded: the last request is the context, its usage count
 const user = (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } })
 const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', text }], source: { kind: 'system-prompt' } })
 
-function makeAdapter({ kind = 'acp', args = [], records = {}, usage = [], engines = [] } = {}) {
+function makeAdapter({ kind = 'acp', args = [], records = {}, usage = [], engines = [], processPool } = {}) {
   const file = FIXTURE(kind === 'acp' ? 'fake-acp.mjs' : 'fake-codex.mjs')
   return new LocalAgentAdapter({
     rt: { warn: () => {} },
+    processPool,
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
     findExecutable: path => path,
     spawnEngine: (engineKind, route, spec) => {
       const engine = engineKind === 'acp'
-        ? new AcpEngine(route, { ...spec, command: process.execPath, args: [file, ...args] }, { findExecutable: path => path })
+        ? new AcpEngine(route, { ...spec, command: process.execPath, args: [file, ...args] }, { findExecutable: path => path, processPool })
         : new CodexEngine(route, { ...spec, command: process.execPath, args: [file, ...args] }, { findExecutable: path => path })
       engines.push(engine)
       return engine
@@ -245,10 +249,251 @@ test('a one-off request runs in a session of its own and closes it', async (t) =
   t.after(() => adapter.dispose())
   await turn(adapter, 's1', [user('m1', 'hello')])
   const answer = await adapter.ask('s1', { system: 'You decide.', prompt: 'count-sessions', signal: AbortSignal.timeout(10_000) })
-  // The Bot's session and this one were open while it answered.
-  assert.equal(answer, 'sessions: 2')
+  // The background request has its own process and sees only its own session.
+  assert.equal(answer, 'sessions: 1')
   assert.equal(adapter.live.size, 1)
   assert.equal((await turn(adapter, 's1', [user('m1', 'hello'), user('m2', 'count-sessions')])).text, 'sessions: 1')
+})
+
+test('ACP background requests use a separate process from the business session', async (t) => {
+  const engines = []
+  const adapter = makeAdapter({ engines })
+  t.after(() => adapter.dispose())
+  const spawn = adapter.deps.spawnEngine
+  const pids = []
+  adapter.deps.spawnEngine = (...args) => {
+    const engine = spawn(...args)
+    const open = engine.open.bind(engine)
+    engine.open = async (...openArgs) => {
+      const session = await open(...openArgs)
+      pids.push(engine.child.pid)
+      return session
+    }
+    return engine
+  }
+  await turn(adapter, 's1', [user('m1', 'hello')])
+  const business = engines[0].child
+  assert.equal(await adapter.ask('s1', { system: 'Decide.', prompt: 'count-sessions', signal: AbortSignal.timeout(10_000) }), 'sessions: 1')
+  assert.equal(engines.length, 2)
+  assert.equal(pids.length, 2)
+  assert.notEqual(pids[1], business.pid)
+  assert.equal(business.exitCode, null)
+  assert.match((await turn(adapter, 's1', [user('m1', 'hello'), user('m2', 'next')])).text, /ok: next/)
+})
+
+test('a stuck ACP background request times out without interrupting the business session', async t => {
+  const adapter = makeAdapter()
+  adapter.deps.sideTimeoutMs = 100
+  t.after(() => adapter.dispose())
+  const history = [user('m1', 'hello')]
+  await turn(adapter, 's1', history)
+  const emergency = new AbortController()
+  const timer = setTimeout(() => emergency.abort(new Error('external stop')), 1_000)
+  try {
+    await assert.rejects(adapter.ask('s1', { system: 'Decide.', prompt: 'hang', signal: emergency.signal }), /timed out/i)
+  } finally {
+    clearTimeout(timer)
+    emergency.abort()
+  }
+  assert.match((await turn(adapter, 's1', [...history, user('m2', 'still working')])).text, /ok: still working/)
+})
+
+test('adapter retires idle sessions but never a running session after silence', async t => {
+  const adapter = makeAdapter()
+  adapter.deps.idleCloseMs = 20
+  t.after(() => adapter.dispose())
+  const live = await adapter.liveFor({ sessionId: 's1', provider: 'local-acp-fake', model: 'default' }, 'read-only')
+  live.state = 'running'
+  live.push({ type: 'status' })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(live.dead, false)
+  live.state = 'idle'
+  live.push({ type: 'status' })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(live.dead, true)
+})
+
+test('a silent in-flight ACP turn survives the idle grace period', async t => {
+  const adapter = makeAdapter()
+  adapter.deps.idleCloseMs = 20
+  t.after(() => adapter.dispose())
+  const running = turn(adapter, 's1', [user('m1', 'hang')])
+  running.catch(() => {})
+  while (adapter.live.get('s1')?.state !== 'running') await new Promise(resolve => setTimeout(resolve, 10))
+  await new Promise(resolve => setTimeout(resolve, 90))
+  assert.equal(adapter.live.get('s1')?.dead, false)
+  const interrupted = assert.rejects(running, /interrupted/i)
+  await adapter.closeSession('s1')
+  await interrupted
+})
+
+test('an ACP session waiting for approval survives the idle grace period', async t => {
+  const adapter = makeAdapter()
+  adapter.deps.idleCloseMs = 20
+  t.after(() => adapter.dispose())
+  await turn(adapter, 's1', [user('m1', 'ask-permission')])
+  assert.equal(adapter.live.get('s1')?.state, 'suspended')
+  await new Promise(resolve => setTimeout(resolve, 90))
+  assert.equal(adapter.live.get('s1')?.dead, false)
+})
+
+test('different bots using the same ACP route get separate processes', async t => {
+  const engines = []
+  const adapter = makeAdapter({ engines })
+  adapter.deps.botForSession = sid => ({ s1: 'bot-a', s2: 'bot-b' })[sid]
+  t.after(() => adapter.dispose())
+  await turn(adapter, 's1', [user('m1', 'hello')])
+  await turn(adapter, 's2', [user('m2', 'hello')])
+  assert.equal(engines.length, 2)
+  assert.notEqual(engines[0].child.pid, engines[1].child.pid)
+})
+
+test('a waiting Bot can reclaim another idle Bot process when the ACP pool is full', async t => {
+  const pool = new ProcessPool(1)
+  const adapter = makeAdapter({ processPool: pool })
+  adapter.deps.botForSession = sid => ({ s1: 'bot-a', s2: 'bot-b' })[sid]
+  adapter.deps.cwdFor = async () => tmpdir()
+  t.after(() => adapter.dispose())
+  await turn(adapter, 's1', [user('m1', 'hello')])
+  const result = await Promise.race([
+    turn(adapter, 's2', [user('m2', 'hello')]),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('queued too long')), 1_000)),
+  ])
+  assert.match(result.text, /ok:/)
+})
+
+test('background timeout cancels its queued ACP startup while the business Bot is active', async t => {
+  const adapter = makeAdapter({ processPool: new ProcessPool(1) })
+  adapter.deps.sideTimeoutMs = 100
+  t.after(() => adapter.dispose())
+  const business = turn(adapter, 's1', [user('m1', 'hang')])
+  business.catch(() => {})
+  while (adapter.live.get('s1')?.state !== 'running') await new Promise(resolve => setTimeout(resolve, 10))
+  const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('test wait expired')), 1_000))
+  await assert.rejects(Promise.race([adapter.ask('s1', { system: 'Decide.', prompt: 'answer' }), timeout]), /timed out/i)
+  assert.equal(adapter.live.get('s1').state, 'running')
+})
+
+test('a background request cancelled during the ACP handshake kills its process and spares the business Bot', async t => {
+  const engines = []
+  const adapter = makeAdapter({ engines, records: { s1: { route: 'local-acp-fake', model: 'default' } } })
+  adapter.deps.sideTimeoutMs = 150
+  t.after(() => adapter.dispose())
+  const history = [user('m1', 'hello')]
+  await turn(adapter, 's1', history)
+  const business = engines[0].child
+  // Only the one-off engine stalls: it never answers session/new.
+  const spawn = adapter.deps.spawnEngine
+  adapter.deps.spawnEngine = (kind, route, spec) => spawn(kind, route, { ...spec, env: { ...spec.env, DSB_STALL_HANDSHAKE: '1' } })
+  await assert.rejects(adapter.ask('s1', { system: 'Decide.', prompt: 'answer' }), /timed out/i)
+  const side = engines[1].child
+  for (let attempt = 0; attempt < 200 && side !== undefined && side.exitCode === null && side.signalCode === null; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.ok(side === undefined || side.exitCode !== null || side.signalCode !== null)
+  assert.equal(adapter.sideRequests.size, 0)
+  assert.equal(business.exitCode, null)
+  assert.equal(business.signalCode, null)
+  assert.match((await turn(adapter, 's1', [...history, user('m2', 'still working')])).text, /ok: still working/)
+})
+
+test('background memory work holds one process at a time and never starves a business turn', async t => {
+  const pool = new ProcessPool(2, { backgroundLimit: 1 })
+  const adapter = makeAdapter({ processPool: pool, records: { s1: { route: 'local-acp-fake', model: 'default' } } })
+  t.after(() => adapter.dispose())
+  const history = [user('m1', 'hello')]
+  await turn(adapter, 's1', history)
+  const first = adapter.ask('s1', { system: 'Decide.', prompt: 'hang' })
+  first.catch(() => {})
+  for (let attempt = 0; attempt < 100 && pool.backgroundActive < 1; attempt += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(pool.backgroundActive, 1)
+  let secondDone = false
+  const second = adapter.ask('s1', { system: 'Decide.', prompt: 'answer' }).then(reply => { secondDone = true; return reply })
+  second.catch(() => {})
+  await new Promise(resolve => setTimeout(resolve, 80))
+  // The second memory job waits for the background sub-quota, not for business.
+  assert.equal(secondDone, false)
+  // A business turn still opens and answers while both background jobs exist.
+  assert.match((await turn(adapter, 's1', [...history, user('m2', 'business first')])).text, /ok: business first/)
+  assert.equal(secondDone, false)
+  await adapter.stopTurn(adapter.live.get('s1'), 'test')
+  await new Promise(resolve => setTimeout(resolve, 20))
+})
+
+test('ACP process cwd and session cwd match the configured Bot workspace', async t => {
+  const root = mkdtempSync(join(tmpdir(), '工作 空间-'))
+  const expected = await realpath(root)
+  const adapter = makeAdapter()
+  adapter.deps.botForSession = () => 'bot-a'
+  adapter.deps.cwdFor = async () => root
+  t.after(async () => {
+    const child = adapter.live.get('s1')?.engine.child
+    const exited = child && child.exitCode === null && child.signalCode === null
+      ? new Promise(resolve => child.once('exit', resolve)) : Promise.resolve()
+    await adapter.dispose()
+    await exited
+    rmSync(root, { recursive: true, force: true })
+  })
+  const result = await turn(adapter, 's1', [user('m1', 'show-cwds')])
+  assert.equal(result.text, `process cwd: ${expected}; session cwd: ${expected}`)
+})
+
+test('an ACP turn writes redacted prompt and stop lifecycle events', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-trace-'))
+  const log = new TraceLog(root)
+  const adapter = makeAdapter()
+  adapter.deps.traceLog = log
+  adapter.deps.botForSession = () => 'PRIVATE_BOT_ID'
+  t.after(async () => { await adapter.dispose(); rmSync(root, { recursive: true, force: true }) })
+  await turn(adapter, 's1', [user('m1', 'PRIVATE_TEST_CONTENT')])
+  await log.flush()
+  const name = `acp-${new Date().toISOString().slice(0, 10)}.ndjson`
+  const raw = readFileSync(join(root, name), 'utf8')
+  assert.equal(raw.includes('PRIVATE_TEST_CONTENT'), false)
+  const events = raw.trim().split('\n').map(line => JSON.parse(line).event)
+  assert.ok(raw.trim().split('\n').map(line => JSON.parse(line)).every(entry => entry.botIdHash))
+  assert.equal(raw.includes('PRIVATE_BOT_ID'), false)
+  assert.ok(events.includes('prompt_sent'))
+  assert.ok(events.includes('stop_reason_received'))
+})
+
+test('an ACP process exit trace preserves numeric pid and exit code', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-trace-exit-'))
+  const log = new TraceLog(root)
+  const adapter = makeAdapter()
+  adapter.deps.traceLog = log
+  t.after(async () => { await adapter.dispose(); rmSync(root, { recursive: true, force: true }) })
+  const live = await adapter.liveFor({ sessionId: 's1', provider: 'local-acp-fake', model: 'default' }, 'read-only')
+  live.push({ type: 'error', processExit: true, pid: 42, exitCode: 7, error: new Error('PRIVATE_TEST_ERROR') })
+  await log.flush()
+  const raw = readFileSync(join(root, `acp-${new Date().toISOString().slice(0, 10)}.ndjson`), 'utf8')
+  const entry = JSON.parse(raw.trim())
+  assert.equal(entry.event, 'process_exit')
+  assert.equal(entry.pid, 42)
+  assert.equal(entry.exitCode, 7)
+  assert.equal(raw.includes('PRIVATE_TEST_ERROR'), false)
+})
+
+test('closing a running session reports interruption instead of fake success', async t => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const live = await adapter.liveFor({ sessionId: 's1', provider: 'local-acp-fake', model: 'default' }, 'read-only')
+  live.state = 'running'
+  const pending = live.next()
+  await adapter.closeLive(live)
+  const event = await pending
+  assert.equal(event.type, 'error')
+  assert.match(event.error.message, /interrupt/i)
+})
+
+test('stopping and closing a session never turns the interruption into success', async t => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const live = await adapter.liveFor({ sessionId: 's1', provider: 'local-acp-fake', model: 'default' }, 'read-only')
+  live.state = 'running'
+  const pending = live.next()
+  await adapter.closeSession('s1')
+  assert.equal((await pending).type, 'error')
 })
 
 test('a one-off request the CLI refuses ends at once', async () => {
@@ -346,21 +591,24 @@ test('a one-off session that opens after disposal is closed without starting its
   assert.equal(adapter.sideRequests.size, 0)
 })
 
-test('overlapping ACP one-off requests retain their shared process until both finish', async t => {
+test('overlapping ACP one-off requests use independent processes', async t => {
   const adapter = makeAdapter({ records: { s1: { route: 'local-acp-fake', model: 'default' } } })
   t.after(() => adapter.dispose())
-  const engine = adapter.engine('local-acp-fake')
   const started = Promise.withResolvers()
-  const prompt = engine.prompt.bind(engine)
-  engine.prompt = (session, blocks, options) => {
-    const result = prompt(session, blocks, options)
-    if (blocks.some(block => block.text?.endsWith('hang'))) started.resolve()
-    return result
+  const spawn = adapter.deps.spawnEngine
+  adapter.deps.spawnEngine = (...args) => {
+    const engine = spawn(...args)
+    const prompt = engine.prompt.bind(engine)
+    engine.prompt = (session, blocks, options) => {
+      const result = prompt(session, blocks, options)
+      if (blocks.some(block => block.text?.endsWith('hang'))) started.resolve(engine.child)
+      return result
+    }
+    return engine
   }
   const controller = new AbortController()
   const rejected = assert.rejects(adapter.ask('s1', { system: 'Decide.', prompt: 'hang', signal: controller.signal }), /stopped/)
-  await started.promise
-  const child = engine.child
+  const child = await started.promise
   const exited = new Promise(resolve => child.once('close', resolve))
   t.after(async () => { controller.abort(new Error('stopped')); await adapter.dispose(); await exited })
   assert.match(await adapter.ask('s1', { system: 'Decide.', prompt: 'answer' }), /ok:/)
@@ -723,7 +971,7 @@ test('dispose() unblocks when a non-isolated ACP ask() is stuck waiting in engin
   await assert.rejects(asked)
 })
 
-test('ask() finishing on a shared ACP engine does not close it underneath an in-flight probeModels()', async (t) => {
+test('ask() finishing on a separate ACP engine does not close an in-flight probeModels()', async (t) => {
   const concurrentProbeScript = `
     let buf = '', next = 0, heldProbe = null
     const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
@@ -738,7 +986,10 @@ test('ask() finishing on a shared ACP engine does not close it underneath an in-
         if (method === 'initialize') {
           send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } }, authMethods: [] } })
         } else if (method === 'session/new') {
-          if (heldProbe === null) { heldProbe = id; continue }
+          if (process.argv.includes('probe')) {
+            setTimeout(() => send({ jsonrpc: '2.0', id, result: { sessionId: 'acp-probe', configOptions: [{ id: 'model', category: 'model', name: 'Model', options: [{ id: 'm-fast', name: 'Fast' }] }] } }), 500)
+            continue
+          }
           send({ jsonrpc: '2.0', id, result: { sessionId: 'acp-' + (++next), configOptions: [] } })
         } else if (method === 'session/prompt') {
           send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } })
@@ -762,6 +1013,13 @@ test('ask() finishing on a shared ACP engine does not close it underneath an in-
     records: { s1: { route: 'local-acp-fake', model: 'default' } },
     engines,
   })
+  const spawn = adapter.deps.spawnEngine
+  let created = 0
+  adapter.deps.spawnEngine = (...args) => {
+    const engine = spawn(...args)
+    if (created++ === 0) engine.engine.args.push('--', 'probe')
+    return engine
+  }
   t.after(() => adapter.dispose())
 
   const probing = adapter.probeModels('local-acp-fake')

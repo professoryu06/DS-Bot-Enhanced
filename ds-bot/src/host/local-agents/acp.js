@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
-import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
+import { cleanEnv, findEngineExecutable, spawnAgent, stopChild, terminateChild } from './discover.js'
 import { acpMode } from './engines.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
@@ -44,13 +44,21 @@ const EFFORT_NAMES = { off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medi
 // {type:'context',used?,size?} (how full the CLI's own context is) |
 // {type:'compaction',status:'started'|'completed'|'failed'}
 export class AcpEngine {
-  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts = new Map(), cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS }) {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts = new Map(), cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, processPool, poolTier = 'business', closeGraceMs = 5_000, closeKillMs = 2_000 }) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
     this.defaultEfforts = defaultEfforts
     this.sessionEfforts = sessionEfforts
     this.cancelAckTimeoutMs = cancelAckTimeoutMs
+    this.processPool = processPool
+    this.poolTier = poolTier
+    this.closeGraceMs = closeGraceMs
+    this.closeKillMs = closeKillMs
+    this.startController = undefined
+    // Generation token: every process this engine starts gets a new id, and a
+    // late event from an older process must never act on the current one.
+    this.instanceId = 0
     this.hasModelConfig = false
     this.child = undefined
     this.peer = undefined
@@ -119,7 +127,7 @@ export class AcpEngine {
     return new AcpEngine(
       this.route,
       { ...this.engine, cwdPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
-      { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, cancelAckTimeoutMs: this.cancelAckTimeoutMs },
+      { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, cancelAckTimeoutMs: this.cancelAckTimeoutMs, processPool: this.processPool, poolTier: this.poolTier },
     )
   }
 
@@ -141,31 +149,42 @@ export class AcpEngine {
   }
 
   async startPeer() {
+    const instanceId = ++this.instanceId
     const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     this.bin = bin
-    const spawnCwd = this.engine.spawnCwd && existsSync(this.engine.spawnCwd) ? this.engine.spawnCwd : undefined
-    const child = spawnAgent(bin, this.engine.args ?? [], {
+    const controller = this.startController = new AbortController()
+    const release = this.processPool === undefined ? () => {} : await this.processPool.acquire(controller.signal, { tier: this.poolTier })
+    this.lastPoolWaitMs = release.waitMs
+    if (controller.signal.aborted) { release(); throw controller.signal.reason }
+    const spawnCwd = this.engine.spawnCwd
+    let child
+    try { child = spawnAgent(bin, this.engine.args ?? [], {
       ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
       env: cleanEnv(this.engine.env ?? {}),
       stdio: ['pipe', 'pipe', 'inherit'],
       windowsHide: true,
-    })
+    }) } catch (error) { release(); throw error }
+    child.once('exit', release)
+    child.once('error', release)
     this.child = child
     const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
     wireProcess(child, peer)
-    const gone = (error) => {
+    const gone = (error, exitCode) => {
       peer.close(error)
       // A process close() let go of must not take the one that replaced it along.
-      if (this.child !== child) return
+      if (this.child !== child || this.instanceId !== instanceId) {
+        this.onStaleExit?.({ engine: 'acp', pid: child.pid, exitCode, instanceId, current: this.instanceId })
+        return
+      }
       this.child = undefined
       this.peer = undefined
       for (const session of this.sessions.values()) {
         session.dead = true
-        session.push({ type: 'error', error })
+        session.push({ type: 'error', error, processExit: true, pid: child.pid, exitCode })
       }
     }
-    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`), code))
     // A CLI that cannot start at all (a broken install, a missing interpreter)
     // raises 'error', never 'exit'; unheard it takes the host down.
     child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
@@ -408,7 +427,7 @@ export class AcpEngine {
       } catch (error) {
         lastError = error
         const text = String(error?.message ?? error)
-        if (mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
+        if (this.peer !== peer || peer.closedError !== undefined || mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
       }
     }
     throw lastError
@@ -425,7 +444,7 @@ export class AcpEngine {
         return { reply, loaded: true }
       } catch (error) {
         const text = String(error?.message ?? error)
-        if (AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
+        if (this.peer !== peer || peer.closedError !== undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
         if (i === modes.length - 1) return { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
       }
     }
@@ -443,6 +462,9 @@ export class AcpEngine {
       const { reply, loaded } = resumeId !== undefined
         ? await this.loadSession(peer, { cwd, mcp, resumeId })
         : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
+      if (session.dead || this.peer !== peer) {
+        throw Object.assign(new Error(`${this.engine.name} exited while opening`), { code: 'LOCAL_AGENT_EXIT' })
+      }
       session.acpSessionId = reply?.sessionId ?? resumeId
       const loadedEffort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
       // Some agents list nothing on session/load: the session reads what this CLI
@@ -453,15 +475,23 @@ export class AcpEngine {
       session.models = listed.models
       // The preset maps to a mode only once the agent has listed its own.
       const mode = acpMode(preset, session.modes, this.engine.modes)
-      if (mode !== undefined) await this.setOption(session, 'mode', mode).catch(() => {})
+      if (mode !== undefined) {
+        await this.setOption(session, 'mode', mode, peer).catch((error) => {
+          if (error?.code === 'LOCAL_AGENT_EXIT' || session.dead || this.peer !== peer) throw error
+        })
+      }
       // A model the agent does not take fails the turn: going on would answer with a
       // model the user did not pick.
       const modelKey = model !== undefined && model !== 'default' ? model : ''
       let modelReply
       if (modelKey !== '') {
-        modelReply = await this.setOption(session, 'model', modelKey).catch((error) => {
+        modelReply = await this.setOption(session, 'model', modelKey, peer).catch((error) => {
+          if (error?.code === 'LOCAL_AGENT_EXIT' || session.dead || this.peer !== peer) throw error
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
         })
+      }
+      if (session.dead || this.peer !== peer) {
+        throw Object.assign(new Error(`${this.engine.name} exited while opening`), { code: 'LOCAL_AGENT_EXIT' })
       }
       const switchedEffort = configOptionsOf(modelReply?.configOptions ?? [], 'thought_level')?.currentValue
       if (!loaded) {
@@ -486,10 +516,16 @@ export class AcpEngine {
     }
   }
 
-  async setOption(session, category, value) {
+  async setOption(session, category, value, expectedPeer) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value)
-    const peer = await this.ensure()
+    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, expectedPeer)
+    // Never call ensure() here: session.acpSessionId belongs exclusively to the
+    // peer that opened it, so respawning after close() would send a stale id to
+    // a brand-new CLI process and leak that process.
+    const peer = this.peer
+    if (session.dead || peer === undefined || (expectedPeer !== undefined && peer !== expectedPeer)) {
+      throw Object.assign(new Error(`${this.engine.name} exited before ${category} could be applied`), { code: 'LOCAL_AGENT_EXIT' })
+    }
     const option = configOptionsOf(session.configOptions ?? [], category)
     if (category === 'model' && option === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0) {
       await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
@@ -504,6 +540,10 @@ export class AcpEngine {
       }
       return reply
     } catch (error) {
+      if (error?.code === 'LOCAL_AGENT_EXIT') throw error
+      if (session.dead || this.peer !== peer) {
+        throw Object.assign(new Error(`${this.engine.name} exited before ${category} could be applied`), { code: 'LOCAL_AGENT_EXIT' })
+      }
       // Agents from before configOptions take model or mode via the legacy request.
       if (category === 'model' && option === undefined && !this.hasModelConfig) {
         await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
@@ -550,12 +590,21 @@ export class AcpEngine {
     // before accepting notices for another prompt on the same session.
     await this.waitForPrompt(session, signal)
     signal?.throwIfAborted()
-    const peer = await this.ensure()
+    const peer = this.peer
+    if (session.dead || peer === undefined) {
+      throw Object.assign(new Error(`${this.engine.name} exited before prompt could start`), { code: 'LOCAL_AGENT_EXIT' })
+    }
     if (configOptionsOf(session.configOptions ?? [], 'thought_level') !== undefined || session.defaultEffort !== undefined || session.effort !== undefined) {
       const current = session.effort ?? session.defaultEffort
       const target = effort ?? session.defaultEffort
       if (target !== undefined && target !== current) {
-        const applied = await this.setOption(session, 'thought_level', target).then(() => true, () => false)
+        const applied = await this.setOption(session, 'thought_level', target, peer).then(
+          () => true,
+          (error) => {
+            if (error?.code === 'LOCAL_AGENT_EXIT' || session.dead || this.peer !== peer) throw error
+            return false
+          },
+        )
         if (applied) {
           session.effort = effort !== undefined && effort !== session.defaultEffort ? effort : undefined
           this.setSessionEffort(session.acpSessionId, session.effort)
@@ -568,6 +617,9 @@ export class AcpEngine {
       }
     }
     signal?.throwIfAborted()
+    if (session.dead || this.peer !== peer) {
+      throw Object.assign(new Error(`${this.engine.name} exited before prompt could start`), { code: 'LOCAL_AGENT_EXIT' })
+    }
     const turn = session.promptTurn = { cancelled: false, controller: new AbortController() }
     const onAbort = () => { turn.cancelled = true }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -640,6 +692,8 @@ export class AcpEngine {
   }
 
   async close() {
+    this.startController?.abort(new Error('agent closed while waiting for a process slot'))
+    this.startController = undefined
     for (const pending of this.pendingOpens.values()) {
       for (const token of pending) token.forgotten = true
     }
@@ -654,10 +708,13 @@ export class AcpEngine {
     this.sessionWorkers.clear()
     await Promise.all([...toClose].map(worker => worker.close().catch(() => {})))
     const child = this.child
-    this.child = undefined
     this.peer = undefined
     this.starting = undefined
-    terminateChild(child)
+    // Keep this.child until the exit lands, so the process's own handler takes
+    // the normal path instead of being reported as a stale process. The lease is
+    // released by that same exit, never before it.
+    await stopChild(child, { name: this.engine.name, graceMs: this.closeGraceMs, killMs: this.closeKillMs })
+    if (this.child === child) this.child = undefined
   }
 
   remember(reply) {

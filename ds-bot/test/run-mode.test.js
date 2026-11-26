@@ -571,12 +571,15 @@ test('the process stopped for a reopen does not take the new one down', async (t
 test('a model change waits for the turn that runs', async (t) => {
   const { adapter } = adapterFor(t)
   const ended = send(adapter, 's1', [message('m1', 'hang')])
+  // Attached before the close: closing now waits for the real process exit, and
+  // the turn's rejection must have a handler by then.
+  const interrupted = assert.rejects(ended, /interrupted/)
   await until(() => adapter.live.get('s1')?.state === 'running', 'the turn')
   const live = adapter.live.get('s1')
   assert.equal(await adapter.liveFor({ sessionId: 's1', provider: 'local-acp-fake', model: 'fake-large' }), live)
   await adapter.closeSession('s1')
   assert.equal(adapter.live.has('s1'), false)
-  await Promise.race([ended, settle()])
+  await interrupted
 })
 
 test('closing a Session answers what its CLI waits on and lets the process go', async (t) => {

@@ -2,16 +2,22 @@
 // JSON-RPC process per route that multiplexes threads. DS Bot Sessions map to
 // threads; turns stream item notifications back.
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
-import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
+import { cleanEnv, findEngineExecutable, spawnAgent, stopChild, terminateChild } from './discover.js'
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
 
 export class CodexEngine {
-  constructor(route, engine, { findExecutable }) {
+  constructor(route, engine, { findExecutable, processPool, closeGraceMs = 5_000, closeKillMs = 2_000 }) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.processPool = processPool
+    this.closeGraceMs = closeGraceMs
+    this.closeKillMs = closeKillMs
+    this.poolTier = 'business'
+    this.startController = undefined
+    this.instanceId = 0
     this.child = undefined
     this.peer = undefined
     this.starting = undefined
@@ -44,20 +50,40 @@ export class CodexEngine {
   }
 
   async startPeer() {
+    const instanceId = ++this.instanceId
     const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
-    const child = spawnAgent(bin, this.engine.args ?? [], {
-      env: cleanEnv(this.engine.env ?? {}),
-      stdio: ['pipe', 'pipe', 'inherit'],
-      windowsHide: true,
-    })
+    const controller = this.startController = new AbortController()
+    const release = this.processPool === undefined
+      ? () => {}
+      : await this.processPool.acquire(controller.signal, { tier: this.poolTier })
+    if (controller.signal.aborted) { release(); throw controller.signal.reason }
+    this.lastPoolWaitMs = release.waitMs
+    let child
+    const spawnCwd = this.engine.spawnCwd
+    try {
+      child = spawnAgent(bin, this.engine.args ?? [], {
+        ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
+        env: cleanEnv(this.engine.env ?? {}),
+        stdio: ['pipe', 'pipe', 'inherit'],
+        windowsHide: true,
+      })
+    } catch (error) {
+      release()
+      throw error
+    }
+    child.once('exit', release)
+    child.once('error', release)
     this.child = child
     const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
     wireProcess(child, peer)
     const gone = (error) => {
       peer.close(error)
       // A process close() let go of must not take the one that replaced it along.
-      if (this.child !== child) return
+      if (this.child !== child || this.instanceId !== instanceId) {
+        this.onStaleExit?.({ engine: 'codex', pid: child.pid, instanceId, current: this.instanceId })
+        return
+      }
       this.child = undefined
       this.peer = undefined
       for (const thread of this.threads.values()) {
@@ -318,20 +344,16 @@ export class CodexEngine {
   }
 
   async close() {
+    this.startController?.abort(new Error('agent closed while waiting for a process slot'))
+    this.startController = undefined
     for (const thread of this.threads.values()) this.releaseCompaction(thread)
     const child = this.child
-    this.child = undefined
     this.peer = undefined
     this.starting = undefined
-    if (child === undefined) return this.closing
-    if (child.exitCode !== null || child.signalCode !== null) return
-    this.closing = new Promise(resolve => {
-      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 5_000)
-      timer.unref?.()
-      child.once('close', () => { clearTimeout(timer); resolve() })
-      child.kill('SIGTERM')
-    })
-    return this.closing
+    // this.child stays until the exit lands: its own handler clears the state,
+    // and the pool lease is released there rather than at request time.
+    await stopChild(child, { name: this.engine.name, graceMs: this.closeGraceMs, killMs: this.closeKillMs })
+    if (this.child === child) this.child = undefined
   }
 }
 

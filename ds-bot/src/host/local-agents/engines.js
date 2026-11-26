@@ -57,8 +57,21 @@ const CLIS = {
   'iflow': { name: 'iFlow CLI', kind: 'acp', command: 'iflow', args: ['--experimental-acp'], version: ['--version'], signIn: 'iflow' },
 }
 
+// How many sessions one CLI process serves, stated per engine rather than
+// assumed by the caller:
+//   per-bot-multi-session  one process per Bot; every Session of that Bot is a
+//                          logical session inside it (ACP, Codex app-server).
+//   per-session-process    one process per Session; a second turn cannot share
+//                          the first one's process (Claude Code print mode).
+export const ISOLATION_MODES = {
+  acp: 'per-bot-multi-session',
+  codex: 'per-bot-multi-session',
+  claude: 'per-session-process',
+}
+export const isolationModeOf = spec => ISOLATION_MODES[spec?.kind] ?? 'per-session-process'
+
 // route -> engine, e.g. 'local-codex-cli'. `id` is the CLI's name without the prefix.
-export const ENGINES = Object.fromEntries(Object.entries(CLIS).map(([id, spec]) => [`${ROUTE_PREFIX}${id}`, { ...spec, id }]))
+export const ENGINES = Object.fromEntries(Object.entries(CLIS).map(([id, spec]) => [`${ROUTE_PREFIX}${id}`, { ...spec, id, isolationMode: isolationModeOf(spec) }]))
 
 // An engine found under another product's command (Qoder CN) signs in through that command.
 export function signInFor(spec, path) {
@@ -91,7 +104,7 @@ export function engineOf(route, custom = []) {
   if (ENGINES[route] !== undefined) return ENGINES[route]
   if (route.startsWith(CUSTOM_PREFIX)) {
     const entry = custom.find(agent => agent.id === route.slice(CUSTOM_PREFIX.length))
-    if (entry !== undefined) return { name: entry.name, kind: 'acp', command: entry.command, args: entry.args ?? [], custom: true }
+    if (entry !== undefined) return { name: entry.name, kind: 'acp', command: entry.command, args: entry.args ?? [], custom: true, isolationMode: ISOLATION_MODES.acp }
   }
   return undefined
 }

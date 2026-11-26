@@ -93,6 +93,11 @@ function runTurn(thread, turnId, text, effort, images = []) {
   // What the thread was opened with, for a test that checks the fields.
   // A turn that stays open until a steer lands on it.
   if (text.includes('hold')) return
+  if (text.includes('show-cwd')) {
+    notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i2', type: 'agentMessage', text: `process cwd: ${process.cwd()}` } })
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (text.includes('show-thread')) {
     notice('item/completed', { threadId: thread.id, turnId, item: { id: 'i2', type: 'agentMessage', text: JSON.stringify(thread.params ?? {}) } })
     notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })

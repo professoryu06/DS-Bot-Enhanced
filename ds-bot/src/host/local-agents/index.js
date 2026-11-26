@@ -15,6 +15,9 @@ import { CodexEngine } from './codex.js'
 import { ClaudeEngine } from './claude.js'
 import { ENGINES, customRoute, isLocalAgentRoute, signInFor, validateCustom } from './engines.js'
 import { cleanEnv, findEngineExecutable, findExecutable, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
+import { TraceLog } from '../bot-runtime/trace-log.js'
+import { ProcessPool, resolvePoolOptions } from '../bot-runtime/pool.js'
+import { missingWorkspace } from '../bot-runtime/workspace.js'
 
 const SIGNED_IN_TTL_MS = 60_000
 
@@ -29,9 +32,9 @@ export function presetOf(rt, sessionId) {
   return room?.permission ?? bot?.permission ?? rt.permissionCatalog?.()?.defaultPreset ?? 'workspace-write'
 }
 
-const spawnEngine = (kind, route, spec) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable })
-  : kind === 'codex' ? new CodexEngine(route, spec, { findExecutable })
-    : new ClaudeEngine(route, spec, { findExecutable }))
+const spawnEngine = (kind, route, spec, processPool) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable, processPool })
+  : kind === 'codex' ? new CodexEngine(route, spec, { findExecutable, processPool })
+    : new ClaudeEngine(route, spec, { findExecutable, processPool }))
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -85,11 +88,16 @@ export function install(rt) {
     return { available: supported(), detected: detected(), custom: customView() }
   }
 
+  const poolConfig = resolvePoolOptions(process.env)
+  const processPool = new ProcessPool(poolConfig.limit, { backgroundLimit: poolConfig.backgroundLimit })
   const adapter = new LocalAgentAdapter({
     rt,
+    traceLog: typeof rt.home === 'string' ? new TraceLog(join(rt.home, 'logs')) : undefined,
     customAgents,
     findExecutable,
-    spawnEngine,
+    processPool,
+    idleCloseMs: poolConfig.idleCloseMs,
+    spawnEngine: (kind, route, spec) => spawnEngine(kind, route, spec, processPool),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),
     record: sessionId => store().sessions[sessionId],
     saveRecord: (sessionId, record) => {
@@ -104,13 +112,12 @@ export function install(rt) {
       if (record !== undefined) Object.assign(record, patch)
     },
     presetFor: sessionId => presetOf(rt, sessionId),
+    botForSession: sessionId => rt.selfOf(sessionId),
     cwdFor: async (sessionId) => {
-      try {
-        const agent = await rt.resolveAgent(sessionId)
-        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
-      } catch {
-        return rt.teamFolder?.() ?? tmpdir()
-      }
+      const botId = rt.selfOf(sessionId)
+      const dir = botId === undefined ? undefined : rt.workDirOf?.({ botId })
+      if (dir === undefined) throw missingWorkspace(botId)
+      return dir
     },
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
     toolsFor: (options) => {

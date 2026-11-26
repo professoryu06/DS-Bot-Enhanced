@@ -5,6 +5,7 @@ import { execFile, spawn } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join, win32 } from 'node:path'
+import { guardOf, spawnGuarded } from '../bot-runtime/proc-guard.js'
 
 // The CLI signs in by itself; an API key or another agent's backend variable in
 // our environment would shadow that or leak, so neither reaches the child.
@@ -164,16 +165,83 @@ export function launchOf(executable, args, { platform = process.platform, readFi
   return { file: process.env.ComSpec ?? 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], options: { windowsVerbatimArguments: true } }
 }
 
-// spawn() for an agent CLI, also when Windows found it as a `.cmd` shim.
+// Stop a child and wait until the OS says it is gone. SIGTERM first; SIGKILL
+// after `graceMs`; if it is still there after `graceMs + killMs`, reject with a
+// clear code instead of waiting forever or pretending the slot is free.
+//
+// On Windows the child is started through the process guard, so "SIGTERM" is a
+// stop request to the guard and "SIGKILL" kills the whole tree it owns, not
+// just the one process this Host can see.
+export function stopChild(child, { graceMs = 5_000, killMs = 2_000, name = 'the agent' } = {}) {
+  if (child === undefined) return Promise.resolve('exited')
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve('exited')
+  const guard = guardOf(child)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(killTimer)
+      clearTimeout(timer)
+      child.removeListener('exit', onExit)
+      if (error === undefined) resolve('exited')
+      else reject(error)
+    }
+    const onExit = () => finish()
+    child.once('exit', onExit)
+    if (guard === undefined) {
+      try { child.kill('SIGTERM') } catch {}
+    } else {
+      // Windows delivers no signal, so nothing a Bot starts can answer a
+      // graceful request: honouring `graceMs` would add five seconds to every
+      // close and still end in the same kill. SIGTERM on Windows always meant
+      // "end it now", and the guard ends the whole tree that way. The stop frame
+      // still goes first, so the guard arms its own deadline and reports a
+      // target that was already leaving as graceful.
+      guard.stopTree(graceMs)
+      guard.killTree()
+    }
+    // Kept ref'd on purpose: a close in progress is work the Host must finish,
+    // and an unref'd timer lets Node exit with the promise still pending.
+    const killTimer = setTimeout(() => {
+      if (guard === undefined) {
+        try { child.kill('SIGKILL') } catch {}
+      } else {
+        guard.killTree()
+      }
+    }, graceMs)
+    const timer = setTimeout(() => {
+      // Out of patience: the guard goes, and the kernel takes the tree with it.
+      if (guard !== undefined) {
+        guard.killTree()
+        guard.forceKill()
+      }
+      finish(Object.assign(new Error(`${name} did not exit within ${graceMs + killMs}ms`), { code: 'PROCESS_EXIT_TIMEOUT' }))
+    }, graceMs + killMs)
+  })
+}
+
+// Let go of a child without waiting: SIGTERM now, SIGKILL later. A guarded child
+// is killed as a tree at once, because there is no such thing as a polite stop
+// for a process this Host is no longer watching.
 export function terminateChild(child) {
   if (child === undefined) return
+  const guard = guardOf(child)
+  if (guard !== undefined) {
+    guard.killTree()
+    return
+  }
   try { child.kill('SIGTERM') } catch {}
   setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 5_000).unref?.()
 }
 
+// spawn() for an agent CLI, also when Windows found it as a `.cmd` shim. On
+// Windows the guard owns the tree, so nothing the CLI starts survives the Host.
 export function spawnAgent(executable, args, options) {
   const launch = launchOf(executable, args)
-  return spawn(launch.file, launch.args, { ...options, ...launch.options, env: agentEnv(executable, options?.env ?? process.env) })
+  const settings = { ...options, ...launch.options, env: agentEnv(executable, options?.env ?? process.env) }
+  if (process.platform !== 'win32') return spawn(launch.file, launch.args, settings)
+  return spawnGuarded(launch.file, launch.args, { ...settings, verbatim: launch.options?.windowsVerbatimArguments === true })
 }
 
 // One `--version` call, bounded; the version line is for display only.
