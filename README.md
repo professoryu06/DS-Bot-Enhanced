@@ -1,8 +1,10 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo.svg" alt="DS Bot" width="260"></picture></p>
 
-# DS Bot
+# DS Bot (Enhanced Fork)
 
-English | [中文](README.zh.md)
+> **Community Fork Notice**: Based on [Fei2411/DS-Bot](https://github.com/Fei2411/DS-Bot) (`v0.3.10`, Apache-2.0). This fork adds **Phase 1 Multi-Bot Isolation Runtime**, a **native Windows Job Object process-tree guard (`dsbot-proc-guard.exe`)**, a **configurable 25-Bot / 10-concurrency LRU process pool**, and **ACP / JSON-RPC disconnect hardening**. See [`PHASE1_ENHANCEMENTS.md`](PHASE1_ENHANCEMENTS.md) for full details.
+
+English | [中文](README.zh.md) | [Phase 1 Enhancements](PHASE1_ENHANCEMENTS.md)
 
 ![version](https://img.shields.io/badge/version-v0.3_preview-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.1-4D6BFE) ![license](https://img.shields.io/badge/license-Apache_2.0-green)
 

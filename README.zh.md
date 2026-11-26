@@ -1,8 +1,10 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo.svg" alt="DS Bot" width="260"></picture></p>
 
-# DS Bot
+# DS Bot（二创增强版）
 
-[English](README.md) | 中文
+> **二创说明**：本仓库基于原开源项目 [Fei2411/DS-Bot](https://github.com/Fei2411/DS-Bot)（`v0.3.10`，Apache-2.0 协议）二创增强，新增 **Phase 1 多 Bot 工作目录与会话隔离运行时**、**Windows 原生 Job Object 进程树守卫（`dsbot-proc-guard.exe`）**、**25 Bot / 10 并发可配置 LRU 进程池** 以及 **ACP / JSON-RPC 断管与竞态加固**。完整改造文档见 [`PHASE1_ENHANCEMENTS.md`](PHASE1_ENHANCEMENTS.md)。
+
+[English](README.md) | 中文 | [Phase 1 增强说明](PHASE1_ENHANCEMENTS.md)
 
 ![版本](https://img.shields.io/badge/版本-v0.3_预览-blue) ![DSH](https://img.shields.io/badge/DSH-0.2.2--rc.1-4D6BFE) ![许可](https://img.shields.io/badge/许可-Apache_2.0-green)
 
